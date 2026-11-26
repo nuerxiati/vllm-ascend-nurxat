@@ -49,7 +49,21 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         groups = list(attn_groups_iter)
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
-        layer_caches: dict[str, Any] = {}
+        def flatten_cache_views(cache: Any) -> list[torch.Tensor]:
+            # DSV4.1 A5 indexer layers bind [(k_view, scale_view)]: the cache
+            # layer keeps its kv_cache[0] contract while each component is
+            # itself a tuple. Flatten recursively so every logical tensor view
+            # gets its own upstream zeroer.
+            if isinstance(cache, torch.Tensor):
+                return [cache]
+            if isinstance(cache, (tuple, list)):
+                views: list[torch.Tensor] = []
+                for item in cache:
+                    views.extend(flatten_cache_views(item))
+                return views
+            return []
+
+        layer_views: dict[str, list[torch.Tensor]] = {}
         for group in groups:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
@@ -57,11 +71,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 kv_cache = static_forward_context[layer_name].kv_cache
                 if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
-                layer_caches[layer_name] = kv_cache
-        component_count = 1
-        for kv_cache in layer_caches.values():
-            if isinstance(kv_cache, (tuple, list)):
-                component_count = max(component_count, len(kv_cache))
+                layer_views[layer_name] = flatten_cache_views(kv_cache)
+        component_count = max((len(views) for views in layer_views.values()), default=1)
 
         self._zeroers: list[KVBlockZeroer] = []
         for component_id in range(component_count):
@@ -72,12 +83,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
                         continue
-                    kv_cache = layer_caches[layer_name]
-                    component = None
-                    if isinstance(kv_cache, torch.Tensor) and component_id == 0:
-                        component = kv_cache
-                    elif isinstance(kv_cache, (tuple, list)) and component_id < len(kv_cache):
-                        component = kv_cache[component_id]
+                    views = layer_views[layer_name]
+                    component = views[component_id] if component_id < len(views) else None
                     # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if component is not None and component.numel() > 0:
                         layer_names.append(layer_name)

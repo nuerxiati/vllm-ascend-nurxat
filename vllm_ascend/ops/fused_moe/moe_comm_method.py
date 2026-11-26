@@ -66,8 +66,17 @@ def get_moe_comm_method(
 
 
 def setup_moe_comm_method(moe_config):
+    # Called once per MoE layer (every FusedMoE ctor). Rebuilding here
+    # created fresh HCCL communicators via get_hccl_comm_name(); a 48-rank EP
+    # comm registers 47 siblings per comm per device, so ~60 layers x 8
+    # devices exceeds the HCCP 12000-sibling ceiling and
+    # hcclCommInitRootInfoConfig fails with HCCL_E_NETWORK(19). The comm
+    # methods are layer-agnostic, so build them once per execution shape.
     if moe_config.ep_size > 1:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
+        _alltoall_key = _moe_config_key(MoECommType.ALLTOALL, moe_config)
+        if _alltoall_key in _MoECommMethods:
+            return
+        _MoECommMethods[_alltoall_key] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)

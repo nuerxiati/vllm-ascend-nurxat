@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm.distributed import get_tp_group
+
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
@@ -272,6 +274,27 @@ def qsmla(
     softmax_scale,
     compressed_lengths=None,
 ):
+    tp_group = get_tp_group()
+    tp_world = tp_group.world_size
+    local_heads = q.shape[1]
+    local_tokens = q.shape[0]
+    gather_heads = tp_world > 1 and q.dim() == 3 and local_heads * tp_world == 64
+    q_arg = q
+    sinks_arg = sinks
+    if gather_heads:
+        # TP ranks can hold different token counts on a decode step. Pad to the
+        # group maximum before the head gather; qsmla only reads rows covered by
+        # cu_seqlens_q, so the zero-padded tail is ignored.
+        size_all = tp_group.all_gather(
+            torch.tensor([local_tokens], dtype=torch.int32, device=q.device), dim=0
+        )
+        max_tokens = int(size_all.max().item())
+        if max_tokens > local_tokens:
+            padded = q.new_zeros((max_tokens, local_heads, q.shape[2]))
+            padded[:local_tokens] = q
+            q_arg = padded
+        q_arg = tp_group.all_gather(q_arg.contiguous(), dim=1)
+        sinks_arg = tp_group.all_gather(sinks.detach().float().contiguous(), dim=0)
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
     has_cmp = cmp_kv is not None
     if has_cmp:
@@ -283,7 +306,7 @@ def qsmla(
     task_metadata = metadata.swa.smla_metadata
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     output, _ = ops.mixed_quant_sparse_flash_mla(
-        q,
+        q_arg,
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_indices,
@@ -295,7 +318,7 @@ def qsmla(
         seqused_cmp_kv=metadata.attention.cache_seq_lens if has_cmp else None,
         ori_topk_length=ori_lengths,
         cmp_topk_length=cmp_lengths if has_cmp else None,
-        sinks=sinks.detach().float().contiguous(),
+        sinks=sinks_arg.detach().float().contiguous(),
         metadata=task_metadata,
         quant_mode=1,
         softmax_scale=softmax_scale,
@@ -303,6 +326,9 @@ def qsmla(
         layout_kv="PA_BBND",
         return_softmax_lse=False,
     )
+    if gather_heads:
+        head_start = tp_group.rank_in_group * local_heads
+        output = output[:local_tokens, head_start : head_start + local_heads].contiguous()
     return output
 
 

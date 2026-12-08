@@ -29,6 +29,19 @@ SCALE_GROUP = 32
 CHUNK_ROWS = 1 << 22
 
 
+# A5 returns 107000 when ACL_HOST_REG_PINNED is set. MAPPED alone is accepted
+# for both aclrtMallocHost and shared mappings, including a 183 GiB table.
+_A5_HOST_REG_MAPPED = 0x2
+
+
+def _register_host(lib, pointer, size: int) -> int:
+    flags = DeviceOperator.host_register_flags()
+    rc = lib.aclrtHostRegisterV2(pointer, size, flags)
+    if rc == 107000 and flags != _A5_HOST_REG_MAPPED:
+        rc = lib.aclrtHostRegisterV2(pointer, size, _A5_HOST_REG_MAPPED)
+    return rc
+
+
 def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
     """Ask the kernel to back a shared Engram mapping with shmem THPs."""
     try:
@@ -158,7 +171,7 @@ class HostUvaBuffer:
         self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
         self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
         try:
-            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
+            rc = _register_host(self.lib, self.pointer, size)
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
             address = ctypes.c_void_p()
@@ -304,7 +317,13 @@ class SharedUvaBuffer:
             assert self.shm.size >= size
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
             _madvise_hugepage(self.shm, size)
-            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, DeviceOperator.host_register_flags())
+            # One rank at a time. Concurrent registration of the same 183 GiB
+            # mapping makes later ranks fail even when the flag is valid.
+            rc = 0
+            for turn in range(group.world_size):
+                if group.rank_in_group == turn:
+                    rc = _register_host(self.lib, address_of_mapping, size)
+                dist.barrier(group=cpu_group)
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
             # Registration succeeded: from here on the mapping owes exactly one

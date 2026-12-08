@@ -865,20 +865,53 @@ class DeepseekV41DecoderLayer(nn.Module):
     def hc_collapse(x, pre_mix):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
+    def _hc_pre_eager(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
+        # This CANN build has no aclnnHcPre in libopapi.so. Match the CPU
+        # reference used by test_npu_hc_pre so profile and graph replay still run.
+        hc = self.hc_mult
+        x_float = x.float()
+        x_flat = x_float.flatten(-2)
+        inv_rms = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + self.norm_eps)
+        mixes = F.linear(x_flat, hc_fn.float()) * inv_rms
+        pre, post, comb_frag = mixes.split([hc, hc, hc * hc], dim=-1)
+        comb_frag = comb_frag.unflatten(-1, (hc, hc))
+        pre = torch.sigmoid(pre * hc_scale[0] + hc_base[:hc]) + self.hc_eps
+        post = 2 * torch.sigmoid(post * hc_scale[1] + hc_base[hc : 2 * hc])
+        comb_frag = comb_frag * hc_scale[2] + hc_base[2 * hc :].view(hc, hc)
+        comb_frag = comb_frag.softmax(-1) + self.hc_eps
+        comb_frag = comb_frag / (comb_frag.sum(-2, keepdim=True) + self.hc_eps)
+        for _ in range(self.hc_sinkhorn_iters - 1):
+            comb_frag = comb_frag / (comb_frag.sum(-1, keepdim=True) + self.hc_eps)
+            comb_frag = comb_frag / (comb_frag.sum(-2, keepdim=True) + self.hc_eps)
+        mix_for_y = pre_mix.float() if pre_mix is not None else pre
+        y = (mix_for_y.unsqueeze(-1) * x_float).sum(dim=-2).to(x.dtype)
+        return y, post, comb_frag, pre
+
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
-        return torch.ops._C_ascend.npu_hc_pre_v3(
-            x,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            pre_mix,
-            hc_mult=self.hc_mult,
-            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
-            norm_eps=self.norm_eps,
-            hc_eps=self.hc_eps,
-        )
+        if getattr(self, "_hc_use_eager", False):
+            return self._hc_pre_eager(x, hc_fn, hc_scale, hc_base, pre_mix)
+        try:
+            return torch.ops._C_ascend.npu_hc_pre_v3(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                pre_mix,
+                hc_mult=self.hc_mult,
+                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+            )
+        except (AttributeError, RuntimeError):
+            self._hc_use_eager = True
+            return self._hc_pre_eager(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     def hc_post(self, x, residual, post, comb):
+        if getattr(self, "_hc_use_eager", False):
+            y = post.unsqueeze(-1) * x.float().unsqueeze(-2) + torch.matmul(
+                comb.transpose(-1, -2), residual.float()
+            )
+            return y.to(dtype=x.dtype)
         return torch.ops._C_ascend.npu_hc_post(
             x.unsqueeze(0),
             residual.unsqueeze(0),

@@ -285,14 +285,18 @@ def qsmla(
         # TP ranks can hold different token counts on a decode step. Pad to the
         # group maximum before the head gather; qsmla only reads rows covered by
         # cu_seqlens_q, so the zero-padded tail is ignored.
-        size_all = tp_group.all_gather(
-            torch.tensor([local_tokens], dtype=torch.int32, device=q.device), dim=0
-        )
-        max_tokens = int(size_all.max().item())
-        if max_tokens > local_tokens:
-            padded = q.new_zeros((max_tokens, local_heads, q.shape[2]))
-            padded[:local_tokens] = q
-            q_arg = padded
+        # Graph capture cannot host-sync: torch.tensor(..., device=npu) plus
+        # .item() issues aclrtMemcpy on the capturing stream (107030). Decode
+        # buckets are uniform across the TP group, so capture just gathers q.
+        if not torch.npu.is_current_stream_capturing():
+            size_all = tp_group.all_gather(
+                torch.tensor([local_tokens], dtype=torch.int32, device=q.device), dim=0
+            )
+            max_tokens = int(size_all.max().item())
+            if max_tokens > local_tokens:
+                padded = q.new_zeros((max_tokens, local_heads, q.shape[2]))
+                padded[:local_tokens] = q
+                q_arg = padded
         q_arg = tp_group.all_gather(q_arg.contiguous(), dim=1)
         sinks_arg = tp_group.all_gather(sinks.detach().float().contiguous(), dim=0)
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)

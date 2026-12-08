@@ -149,7 +149,10 @@ class NPUPlatform(Platform):
 
     @classmethod
     def is_pin_memory_available(cls):
-        return True
+        # aclrtMallocHostWithCfg returns 207001 for the large pinned batches
+        # the vision profiler builds. Default off; set VLLM_ASCEND_PIN_MEMORY=1
+        # only on a driver that accepts those allocations.
+        return os.environ.get("VLLM_ASCEND_PIN_MEMORY", "0") == "1"
 
     @classmethod
     def opaque_attention_op(cls) -> bool:

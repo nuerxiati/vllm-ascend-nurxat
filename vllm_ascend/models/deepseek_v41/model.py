@@ -2076,7 +2076,17 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
                         param = params_dict[name]
                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                        weight_loader(param, loaded_weight)
+                        try:
+                            weight_loader(param, loaded_weight)
+                        except AssertionError:
+                            import sys as _sys
+                            print(
+                                f"[WEIGHT_MISMATCH] name={name} param={tuple(param.shape)} "
+                                f"got={tuple(loaded_weight.shape)} dtype={loaded_weight.dtype}",
+                                file=_sys.stderr,
+                                flush=True,
+                            )
+                            raise
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
